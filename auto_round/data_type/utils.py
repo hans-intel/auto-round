@@ -142,7 +142,11 @@ def round_ste(x: torch.Tensor):
     Returns:
         torch.Tensor
     """
-    return (x.round() - x).detach() + x
+    if x.device.type == "xpu":
+        rounded = torch.where(x >= 0, torch.floor(x + 0.5), torch.ceil(x - 0.5))
+    else:
+        rounded = x.round()
+    return (rounded - x).detach() + x
 
 
 def floor_ste(x: torch.Tensor):

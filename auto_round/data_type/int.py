@@ -158,11 +158,17 @@ def quant_tensor_sym(
 
     wmin_abs = -(wmin_tmp * min_scale)  # pylint: disable=E1130
     wmax_abs = wmax_tmp * max_scale
-    max_v = (2 * (wmax_abs < wmin_abs).int() - 1) * torch.max(wmax_abs, wmin_abs)
+    max_abs = torch.maximum(wmax_abs, wmin_abs)
+    max_v = torch.where(wmax_abs < wmin_abs, -max_abs, max_abs)
     scale = (max_v / maxq).to(scale_dtype)
     scale = torch.where(scale < 0, torch.clamp(scale, max=-q_scale_thresh), torch.clamp(scale, min=q_scale_thresh))
     scale = scale.unsqueeze(dim=-1)
-    int_w = round_ste(tensor / scale + v)
+    pre_round = tensor / scale + v
+    if pre_round.device.type == "xpu":
+        pre_round = pre_round.to(torch.float32)
+        int_w = round_ste(pre_round).to(tensor.dtype)
+    else:
+        int_w = round_ste(pre_round)
     q = torch.clamp(int_w, -maxq, maxq - 1)
     qdq_result = (scale * q).to(tensor.dtype)
     qdq_result = revert_tensor_by_pad(qdq_result, orig_shape=orig_shape, pad_len=pad_len)
