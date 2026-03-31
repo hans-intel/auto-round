@@ -289,12 +289,18 @@ def llm_load_model(
     if "deepseek" in pretrained_model_name_or_path.lower() and trust_remote_code:
         logger.warning("trust_remote_code is enabled by default, please ensure its correctness.")
 
+    requested_device_map = None
+    if use_auto_mapping or (isinstance(device, str) and "," in device):
+        requested_device_map = "auto"
+    elif device_str is not None and device_str != "cpu":
+        requested_device_map = device_str
+
     if _use_hpu_compile_mode():
         model = model_cls.from_pretrained(
             pretrained_model_name_or_path,
             torch_dtype=torch_dtype,
             trust_remote_code=trust_remote_code,
-            device_map="auto" if use_auto_mapping else None,
+            device_map=requested_device_map,
         )
     else:
         try:
@@ -302,7 +308,7 @@ def llm_load_model(
                 pretrained_model_name_or_path,
                 torch_dtype=torch_dtype,
                 trust_remote_code=trust_remote_code,
-                device_map="auto" if use_auto_mapping else None,
+                device_map=requested_device_map,
             )
         except ValueError as e:
             if "FP8 quantized" in str(e):
@@ -311,7 +317,7 @@ def llm_load_model(
                         pretrained_model_name_or_path,
                         torch_dtype=torch_dtype,
                         trust_remote_code=trust_remote_code,
-                        device_map="auto" if use_auto_mapping else None,
+                        device_map=requested_device_map,
                     )
                 logger.warning("the support for fp8 model as input is experimental, please use with caution.")
             else:
@@ -323,7 +329,7 @@ def llm_load_model(
                 pretrained_model_name_or_path,
                 torch_dtype=torch_dtype,
                 trust_remote_code=False,
-                device_map="auto" if use_auto_mapping else None,
+                device_map=requested_device_map,
             )
 
     model = model.eval()

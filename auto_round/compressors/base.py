@@ -271,6 +271,10 @@ class BaseCompressor(object):
         self.diffusion = kwargs.pop("diffusion") if "diffusion" in kwargs else False
         self.quantized = False
         self.is_model_patched = False
+        device = kwargs.pop("device", None)
+        load_device = device if device is not None else device_map
+        if isinstance(load_device, dict):
+            load_device = "cpu"
         if isinstance(model, str):
             try:
                 # config = AutoConfig.from_pretrained(model)
@@ -292,7 +296,7 @@ class BaseCompressor(object):
             model, tokenizer = llm_load_model(
                 model,
                 platform=platform,
-                device="cpu",  # always load cpu first
+                device=load_device,
                 model_dtype=model_dtype,
                 trust_remote_code=self.trust_remote_code,
             )
@@ -346,7 +350,6 @@ class BaseCompressor(object):
         static_kv_dtype = kwargs.pop("static_kv_dtype", None)
         static_attention_dtype = kwargs.pop("static_attention_dtype", None)
         enable_opt_rtn = kwargs.pop("enable_opt_rtn", None)
-        device = kwargs.pop("device", None)
         if envs.AR_USE_MODELSCOPE:
             platform = "model_scope"
         self.platform = platform

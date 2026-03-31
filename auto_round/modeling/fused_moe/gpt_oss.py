@@ -32,6 +32,115 @@ from auto_round.modeling.fused_moe.utils import _update_parameter
 from auto_round.utils import clear_memory, unsupported_meta_device
 
 
+def _get_first_attr(obj: object, attr_names: tuple[str, ...]):
+    for attr_name in attr_names:
+        if hasattr(obj, attr_name):
+            return getattr(obj, attr_name)
+    return None
+
+
+def _find_scale_tensor(experts: nn.Module, proj: str) -> torch.Tensor | None:
+    for attr_name in (f"{proj}_scales", f"{proj}_scale", f"{proj}_weight_scale"):
+        scale_tensor = getattr(experts, attr_name, None)
+        if isinstance(scale_tensor, torch.Tensor):
+            return scale_tensor
+    return None
+
+
+def _unswizzle_to_blocks_scales(experts: nn.Module, proj: str) -> tuple[torch.Tensor, torch.Tensor] | None:
+    proj_tensor = _get_first_attr(experts, (proj,))
+    precision_cfg = _get_first_attr(experts, (f"{proj}_precision_config",))
+    if proj_tensor is None or precision_cfg is None:
+        return None
+
+    try:
+        unswizzle_data = proj_tensor.storage.layout.unswizzle_data
+        weight_data = proj_tensor.storage.data
+        scale_tensor = precision_cfg.weight_scale
+        unswizzle_scale = scale_tensor.storage.layout.unswizzle_data
+        scale_data = scale_tensor.storage.data
+
+        blocks = unswizzle_data(weight_data).transpose(-1, -2)
+        scales = unswizzle_scale(scale_data).transpose(-1, -2)
+
+        num_local_experts = experts.num_experts
+        hidden_size = experts.hidden_size
+        intermediate_size = experts.intermediate_size
+        if proj == "gate_up_proj":
+            blocks = blocks.reshape(num_local_experts, 2 * intermediate_size, hidden_size // 32, 16)
+        else:
+            blocks = blocks.reshape(num_local_experts, hidden_size, intermediate_size // 32, 16)
+
+        return blocks, scales
+    except Exception:
+        return None
+
+
+def _is_unpacked_expert_weight(tensor: object) -> bool:
+    return isinstance(tensor, torch.Tensor) and tensor.ndim == 3
+
+
+def _to_indexable_torch_tensor(tensor: object, name: str) -> torch.Tensor:
+    if isinstance(tensor, torch.Tensor):
+        try:
+            _ = tensor[(0,) * tensor.ndim] if tensor.ndim > 0 else tensor
+            return tensor
+        except Exception:
+            pass
+
+    data = getattr(getattr(tensor, "storage", None), "data", None)
+    if isinstance(data, torch.Tensor):
+        return data
+
+    if hasattr(tensor, "__dlpack__"):
+        try:
+            return torch.utils.dlpack.from_dlpack(tensor)
+        except Exception:
+            pass
+
+    try:
+        converted = torch.as_tensor(tensor)
+        if isinstance(converted, torch.Tensor):
+            return converted
+    except Exception:
+        pass
+
+    raise RuntimeError(
+        f"{name} could not be converted to torch.Tensor for indexing. got type={type(tensor)}"
+    )
+
+
+def _dequantize_mxfp4_experts_to_bf16(original: GptOssMLP) -> tuple[torch.Tensor, torch.Tensor]:
+    experts = original.experts
+    gate_up_proj_blocks = _get_first_attr(experts, ("gate_up_proj_blocks", "gate_up_proj"))
+    down_proj_blocks = _get_first_attr(experts, ("down_proj_blocks", "down_proj"))
+    gate_up_proj_scales = _find_scale_tensor(experts, "gate_up_proj")
+    down_proj_scales = _find_scale_tensor(experts, "down_proj")
+
+    if gate_up_proj_scales is None or down_proj_scales is None:
+        gate_unswizzled = _unswizzle_to_blocks_scales(experts, "gate_up_proj")
+        down_unswizzled = _unswizzle_to_blocks_scales(experts, "down_proj")
+        if gate_unswizzled is not None and down_unswizzled is not None:
+            gate_up_proj_blocks, gate_up_proj_scales = gate_unswizzled
+            down_proj_blocks, down_proj_scales = down_unswizzled
+
+    if not all(
+        isinstance(tensor, torch.Tensor)
+        for tensor in (gate_up_proj_blocks, gate_up_proj_scales, down_proj_blocks, down_proj_scales)
+    ):
+        raise RuntimeError(
+            "Unable to resolve GPT-OSS MXFP4 packed tensors and scales for expert dequantization"
+        )
+
+    from transformers.integrations.mxfp4 import convert_moe_packed_tensors
+
+    gate_up_proj = convert_moe_packed_tensors(gate_up_proj_blocks, gate_up_proj_scales, dtype=torch.bfloat16)
+    down_proj = convert_moe_packed_tensors(down_proj_blocks, down_proj_scales, dtype=torch.bfloat16)
+    return _to_indexable_torch_tensor(gate_up_proj, "gate_up_proj"), _to_indexable_torch_tensor(
+        down_proj, "down_proj"
+    )
+
+
 class GPTOssSingleExpert(nn.Module):
     def __init__(self, hidden_size: int, intermediate_size: int, dtype: torch.dtype | None = None):
         super().__init__()
@@ -86,10 +195,25 @@ class SequentialGPTOSSMoE(ReplacementModuleBase):
     def _materialize_weights(self) -> None:
         original = self._get_original_module()
         if not unsupported_meta_device(original):
+            gate_up_proj = original.experts.gate_up_proj
+            down_proj = original.experts.down_proj
+
+            if not _is_unpacked_expert_weight(gate_up_proj) or not _is_unpacked_expert_weight(down_proj):
+                gate_up_proj, down_proj = _dequantize_mxfp4_experts_to_bf16(original)
+
+            gate_up_proj = _to_indexable_torch_tensor(gate_up_proj, "gate_up_proj")
+            down_proj = _to_indexable_torch_tensor(down_proj, "down_proj")
+
+            if gate_up_proj.ndim != 3 or down_proj.ndim != 3:
+                raise RuntimeError(
+                    "Expected GPT-OSS expert weights with rank-3 tensors for gate_up_proj/down_proj, "
+                    f"but got shapes {tuple(gate_up_proj.shape)} and {tuple(down_proj.shape)}"
+                )
+
             for i, mlp in enumerate(self.experts):
-                _update_parameter(mlp.gate_proj, "weight", original.experts.gate_up_proj[i, :, ::2].T)
-                _update_parameter(mlp.up_proj, "weight", original.experts.gate_up_proj[i, :, 1::2].T)
-                _update_parameter(mlp.down_proj, "weight", original.experts.down_proj[i].T)
+                _update_parameter(mlp.gate_proj, "weight", gate_up_proj[i, :, ::2].T.contiguous())
+                _update_parameter(mlp.up_proj, "weight", gate_up_proj[i, :, 1::2].T.contiguous())
+                _update_parameter(mlp.down_proj, "weight", down_proj[i].T.contiguous())
 
                 _update_parameter(mlp.gate_proj, "bias", original.experts.gate_up_proj_bias[i, ::2])
                 _update_parameter(mlp.up_proj, "bias", original.experts.gate_up_proj_bias[i, 1::2])
