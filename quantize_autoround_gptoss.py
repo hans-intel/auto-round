@@ -15,6 +15,17 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 from auto_round import AutoRound
 
 
+DTYPE_MAP = {
+    "auto": "auto",
+    "bfloat16": torch.bfloat16,
+    "bf16": torch.bfloat16,
+    "float16": torch.float16,
+    "fp16": torch.float16,
+    "float32": torch.float32,
+    "fp32": torch.float32,
+}
+
+
 def log_phase(message: str) -> None:
     timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
     print(f"[quantize_gptoss] {timestamp} {message}", file=sys.stderr, flush=True)
@@ -164,6 +175,11 @@ def parse_args() -> argparse.Namespace:
         help="Optional device_map passed to transformers when --preload_model is used",
     )
     parser.add_argument(
+        "--preload_torch_dtype",
+        default="auto",
+        help="torch_dtype used when --preload_model is enabled: auto, bfloat16, float16, or float32",
+    )
+    parser.add_argument(
         "--watchdog_seconds",
         default=300,
         type=int,
@@ -250,6 +266,14 @@ def default_output_dir(model_name: str, bits: int, group_size: int, fmt: str) ->
     return f"{model_basename}-w{bits}g{group_size}-{format_suffix}"
 
 
+def resolve_torch_dtype(dtype_name: str):
+    normalized = dtype_name.strip().lower()
+    if normalized not in DTYPE_MAP:
+        valid_dtypes = ", ".join(sorted(DTYPE_MAP.keys()))
+        raise ValueError(f"Unsupported preload torch dtype '{dtype_name}'. Expected one of: {valid_dtypes}")
+    return DTYPE_MAP[normalized]
+
+
 def main() -> None:
     args = parse_args()
     output_dir = args.output_dir or default_output_dir(args.model_name, args.bits, args.group_size, args.format)
@@ -262,6 +286,7 @@ def main() -> None:
         f"pack_samples={args.pack_samples} "
         f"device_map={args.device_map} format={args.format} output_dir={output_dir} "
         f"preload_model={args.preload_model} preload_device_map={args.preload_device_map} "
+        f"preload_torch_dtype={args.preload_torch_dtype} "
         f"watchdog_seconds={args.watchdog_seconds} heartbeat_seconds={args.heartbeat_seconds} "
         f"stop_after_construct={args.stop_after_construct}"
     )
@@ -291,6 +316,7 @@ def main() -> None:
         model_load_kwargs = {"trust_remote_code": args.trust_remote_code}
         if args.preload_device_map is not None:
             model_load_kwargs["device_map"] = args.preload_device_map
+        model_load_kwargs["torch_dtype"] = resolve_torch_dtype(args.preload_torch_dtype)
         with timed_phase("load model"):
             with watchdog("load model", args.watchdog_seconds):
                 with heartbeat("load model", args.heartbeat_seconds):

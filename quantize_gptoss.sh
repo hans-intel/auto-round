@@ -20,32 +20,44 @@ MAX_LENGTH="${MAX_LENGTH:-128}"
 DEVICE_MAP="${DEVICE_MAP:-cpu}"
 WATCHDOG_SECONDS="${WATCHDOG_SECONDS:-300}"
 HEARTBEAT_SECONDS="${HEARTBEAT_SECONDS:-30}"
+PRELOAD_MODEL="${PRELOAD_MODEL:-1}"
 PRELOAD_DEVICE_MAP="${PRELOAD_DEVICE_MAP:-cpu}"
+PRELOAD_TORCH_DTYPE="${PRELOAD_TORCH_DTYPE:-auto}"
 EXTRA_ARGS=("$@")
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 cd "$SCRIPT_DIR"
 
+PYTHON_ARGS=(
+  --model_name "$MODEL_NAME"
+  --dataset "$DATASET"
+  --dataset_column "$DATASET_COLUMN"
+  --output_dir "$OUTPUT_DIR"
+  --format "$FORMAT"
+  --bits "$BITS"
+  --group_size "$GROUP_SIZE"
+  --num_samples "$NUM_SAMPLES"
+  --iters "$ITERS"
+  --batch_size "$BATCH_SIZE"
+  --max_length "$MAX_LENGTH"
+  --device_map "$DEVICE_MAP"
+  --trust_remote_code
+  --disable_opt_rtn
+  --sym
+  --watchdog_seconds "$WATCHDOG_SECONDS"
+  --heartbeat_seconds "$HEARTBEAT_SECONDS"
+)
+
+if [[ "$PRELOAD_MODEL" == "1" ]]; then
+  PYTHON_ARGS+=(
+    --preload_model
+    --preload_device_map "$PRELOAD_DEVICE_MAP"
+    --preload_torch_dtype "$PRELOAD_TORCH_DTYPE"
+  )
+fi
+
 PYTHONPATH="$SCRIPT_DIR${PYTHONPATH:+:$PYTHONPATH}" \
 python -u "$SCRIPT_DIR/quantize_autoround_gptoss.py" \
-  --model_name "$MODEL_NAME" \
-  --dataset "$DATASET" \
-  --dataset_column "$DATASET_COLUMN" \
-  --output_dir "$OUTPUT_DIR" \
-  --format "$FORMAT" \
-  --bits "$BITS" \
-  --group_size "$GROUP_SIZE" \
-  --num_samples "$NUM_SAMPLES" \
-  --iters "$ITERS" \
-  --batch_size "$BATCH_SIZE" \
-  --max_length "$MAX_LENGTH" \
-  --device_map "$DEVICE_MAP" \
-  --trust_remote_code \
-  --disable_opt_rtn \
-  --preload_model \
-  --sym \
-  --preload_device_map "$PRELOAD_DEVICE_MAP" \
-  --watchdog_seconds "$WATCHDOG_SECONDS" \
-  --heartbeat_seconds "$HEARTBEAT_SECONDS" \
+  "${PYTHON_ARGS[@]}" \
   "${EXTRA_ARGS[@]}"
