@@ -266,6 +266,110 @@ def default_output_dir(model_name: str, bits: int, group_size: int, fmt: str) ->
     return f"{model_basename}-w{bits}g{group_size}-{format_suffix}"
 
 
+def log_exclusion_debug_info(autoround: AutoRound, stage: str) -> None:
+    from auto_round.utils.model import check_to_quantized, get_lm_head_name
+
+    layer_config = getattr(autoround, "layer_config", {}) or {}
+    supported_types = tuple(getattr(autoround, "supported_types", ()) or ())
+    inner_supported_types = tuple(getattr(autoround, "inner_supported_types", ()) or ())
+
+    def is_fp16_config(config) -> bool:
+        return isinstance(config, dict) and config.get("bits") == 16
+
+    def is_supported_module(module: torch.nn.Module) -> bool:
+        return type(module) in supported_types or module.__class__.__name__ in inner_supported_types
+
+    def has_direct_parameters(module: torch.nn.Module) -> bool:
+        return any(True for _ in module.parameters(recurse=False))
+
+    def sample(names: list[str]) -> list[str]:
+        return names[:8]
+
+    router_candidates = [
+        name
+        for name, module in autoround.model.named_modules()
+        if isinstance(module, torch.nn.Linear) and "router" in name
+    ]
+    router_fp16 = [name for name in router_candidates if is_fp16_config(layer_config.get(name))]
+
+    self_attn_fp16 = [
+        name for name, config in layer_config.items() if is_fp16_config(config) and "self_attn" in name
+    ]
+
+    targeted_supported_layers = []
+    targeted_unquantized_layers = []
+    targeted_quantized_layers = []
+    router_non_quantizable_modules = []
+    for name, module in autoround.model.named_modules():
+        if not any(token in name for token in ("self_attn", "router")) and name != "lm_head":
+            continue
+        if is_supported_module(module):
+            targeted_supported_layers.append(name)
+            if check_to_quantized(module):
+                targeted_quantized_layers.append(name)
+            else:
+                targeted_unquantized_layers.append(name)
+        elif "router" in name and has_direct_parameters(module):
+            router_non_quantizable_modules.append(name)
+
+    router_supported_layers = [name for name in targeted_supported_layers if "router" in name]
+    router_unquantized_layers = [name for name in targeted_unquantized_layers if "router" in name]
+    self_attn_supported_layers = [name for name in targeted_supported_layers if "self_attn" in name]
+    self_attn_unquantized_layers = [name for name in targeted_unquantized_layers if "self_attn" in name]
+
+    lm_head_name = get_lm_head_name(autoround.model)
+    lm_head_config = layer_config.get(lm_head_name) if lm_head_name is not None else None
+    lm_head_fp16 = is_fp16_config(lm_head_config)
+    lm_head_excluded = lm_head_name is not None and (lm_head_fp16 or not autoround.quant_lm_head)
+    lm_head_module = autoround.model.get_submodule(lm_head_name) if lm_head_name is not None else None
+    lm_head_supported = lm_head_module is not None and is_supported_module(lm_head_module)
+    lm_head_quantized = lm_head_supported and check_to_quantized(lm_head_module)
+    lm_head_unquantized = lm_head_supported and not lm_head_quantized
+
+    log_phase(
+        "resolved exclusion debug "
+        f"stage={stage} "
+        f"ignore_layers={autoround.ignore_layers!r} quant_lm_head={autoround.quant_lm_head} "
+        f"self_attn_fp16_count={len(self_attn_fp16)} router_fp16_count={len(router_fp16)} "
+        f"self_attn_supported_count={len(self_attn_supported_layers)} "
+        f"self_attn_unquantized_count={len(self_attn_unquantized_layers)} "
+        f"router_supported_count={len(router_supported_layers)} "
+        f"router_unquantized_count={len(router_unquantized_layers)} "
+        f"router_non_quantizable_count={len(router_non_quantizable_modules)} "
+        f"lm_head_name={lm_head_name} lm_head_fp16={lm_head_fp16} lm_head_excluded={lm_head_excluded} "
+        f"lm_head_supported={lm_head_supported} lm_head_unquantized={lm_head_unquantized}"
+    )
+    if router_candidates or router_non_quantizable_modules:
+        log_phase(
+            "router exclusion debug "
+            f"stage={stage} router_candidates_sample={sample(router_candidates)} "
+            f"router_fp16_sample={sample(router_fp16)} "
+            f"router_supported_sample={sample(router_supported_layers)} "
+            f"router_unquantized_sample={sample(router_unquantized_layers)} "
+            f"router_non_quantizable_sample={sample(router_non_quantizable_modules)}"
+        )
+    if "router" in autoround.ignore_layers and not router_supported_layers and router_non_quantizable_modules:
+        log_phase(
+            "router exclusion conclusion "
+            f"stage={stage} matched_ignore_token='router' supported_router_layers=0 "
+            "router_modules_are_parameter_only_and_not_quantized_by_autoround="
+            f"{sample(router_non_quantizable_modules)}"
+        )
+    if self_attn_supported_layers:
+        log_phase(
+            "self_attn exclusion debug "
+            f"stage={stage} self_attn_supported_sample={sample(self_attn_supported_layers)} "
+            f"self_attn_unquantized_sample={sample(self_attn_unquantized_layers)}"
+        )
+    if lm_head_name is not None:
+        if lm_head_name in layer_config:
+            log_phase(
+                f"lm_head layer_config entry stage={stage} name={lm_head_name} config={layer_config[lm_head_name]}"
+            )
+        else:
+            log_phase(f"lm_head layer_config entry missing stage={stage} name={lm_head_name}")
+
+
 def resolve_torch_dtype(dtype_name: str):
     normalized = dtype_name.strip().lower()
     if normalized not in DTYPE_MAP:
@@ -365,6 +469,7 @@ def main() -> None:
                     ignore_layers=args.ignore_layers,
                 )
     log_phase("AutoRound constructed")
+    log_exclusion_debug_info(autoround, stage="construct")
 
     if args.stop_after_construct:
         log_phase("stop_after_construct requested")
@@ -375,6 +480,7 @@ def main() -> None:
             with heartbeat("quantize_and_save", args.heartbeat_seconds):
                 log_phase(f"starting quantize_and_save output_dir={output_dir}")
                 autoround.quantize_and_save(output_dir, format=args.format)
+    log_exclusion_debug_info(autoround, stage="final")
     log_phase("quantize_and_save finished")
 
 
