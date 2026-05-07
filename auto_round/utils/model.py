@@ -1071,9 +1071,34 @@ def mv_module_from_gpu(module):
         if module.device.type == target_device:
             return module
         else:
+            if _has_meta_params(module):
+                _move_non_meta_to_cpu(module)
+                return module
             return module.to(target_device)
     else:
+        if _has_meta_params(module):
+            _move_non_meta_to_cpu(module)
+            return module
         return module.to("cpu")
+
+
+def _has_meta_params(module):
+    for param in module.parameters():
+        if param.device.type == "meta":
+            return True
+    for buf in module.buffers():
+        if buf.device.type == "meta":
+            return True
+    return False
+
+
+def _move_non_meta_to_cpu(module):
+    for name, param in module.named_parameters():
+        if param.device.type != "meta" and param.device.type != "cpu":
+            param.data = param.data.to("cpu")
+    for name, buf in module.named_buffers():
+        if buf.device.type != "meta" and buf.device.type != "cpu":
+            buf.data = buf.data.to("cpu")
 
 
 def is_moe_model(model: torch.nn.Module) -> bool:
